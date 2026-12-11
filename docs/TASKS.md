@@ -290,3 +290,52 @@ chmod +x "/Users/Patrick/Desktop/Patrick/01_Vibe coding/04_PDF resizer/build.sh"
 後續步驟：
 1. 在當前開發機執行 `bash build.sh` 進行打包
 2. 在未安裝 Python 和 Ghostscript 的 Mac 上測試 dist/PDF 輕巧工具箱.app 的實際運行
+
+---
+---
+
+# TASKS — 專案檢視改進（2026-10-10）
+
+分支：`fix/batch1-robustness`
+
+## 第一批：使用者體驗與資料安全（程式碼完成，待實機測試）
+
+- [x] **1. 輸出不覆蓋既有檔案**：同名檔存在時自動改名為 `檔名 (1).docx` / `檔名_compressed (1).pdf`
+- [x] **2. 壓縮後變大時不保留輸出**：刪除輸出檔並提示「此檔案已無法再壓縮」，不顯示負的縮減比例
+- [x] **4. 對話框關閉後工作狀態不會卡住**：背景執行緒直接更新 `TASKS`；回傳 UI 時若對話框已關閉則忽略
+- [x] **5. 加密 PDF 預先檢查**：開始處理前以 `fitz` 檢查 `needs_pass`，顯示中文提示
+- [x] **6. 移除側邊欄寫死的「Patrick / 本機版本」個人資訊卡**
+
+## 第二批：程式碼整理（完成）
+
+- [x] 10. 抽出 `CompressDialog` / `ConvertDialog` 共用基底類別
+- [x] 11. 「工作」頁改為只更新變動的部分，不每秒整頁重建；避免重複刷新迴圈
+- [x] 12. `::tk::mac::OpenDocument` 註冊移到 `App.__init__`
+
+## 另外排程（待確認）
+
+- [ ] 3. 混合型 PDF（部分頁面為掃描）逐頁判斷 OCR
+- [ ] 7–9. 介面文案：移除佔位頁、修正 Word 卡片描述、拖放入口可選功能
+- [ ] 13–14. 新增 `requirements.txt` 與純函式的 pytest
+- [ ] 15. 以目前版本重新打包（含 Tesseract），並在乾淨的 Mac 上驗收
+- [ ] 16. `01_Pic` 圖片製作成 `.icns` 或移出 repo
+- [ ] 17. 評估移除 OCR 前處理的固定二值化門檻
+
+## 回顧（第一批，2026-10-10）
+
+- 新增 `unique_path()`、`is_encrypted()`、`post_ui()` 三個小工具函式。
+- 兩個對話框的 `_done` / `_error` 合併為 `_finish()`（在背景執行緒更新 `TASKS`）加上 `_show_result()`（更新 UI）。
+- 順手把 `_analyze` 執行緒的 UI 回呼也改用 `post_ui`，理由同第 4 項。
+- 驗證：`py_compile` 通過；`unique_path` 與 `post_ui` 以獨立腳本測試通過。
+- （第二批已補上冒煙測試，見下方）原註記：本機沒有任何裝好 PyMuPDF / customtkinter 的 Python，無法啟動 app。需要手動測：同名檔改名、已壓縮過的 PDF、加密 PDF、處理中關閉對話框後查看「工作」頁。
+- 發現但未處理：輸出檔名含 `%` 時 Ghostscript 會把它當格式字元，可能寫錯檔名（可在 `-sOutputFile` 將 `%` 跳脫成 `%%`）。
+
+## 回顧（第二批，2026-10-10）
+
+- 新增 `PdfDialog` 基底類別：選檔、加密檢查、背景執行、`_finish` / `_show_result` 共用；子類別只設定文字與實作 `_run()`（壓縮另有 `_build_options`、`_precheck`、`_on_file_selected`）。`_run()` 丟出的例外統一由 `_run_safely` 轉成錯誤訊息。
+- 輕微視覺差異：轉換對話框的選檔區塊上下間距 16→14、狀態文字間距改為與壓縮對話框相同。
+- 工作頁：首次進入建立卡片，之後每秒只重建狀態或訊息有變動的卡片內容；工作數量改變（例如從 Dock 開檔）才整頁重建。只保留一個計時器。
+- `::tk::mac::OpenDocument` 移到 `App.__init__` 註冊。
+- **修正第一批的漏洞**：對話框關閉後 `after` 不會失敗，回呼仍會在已銷毀的元件上執行並丟出 TclError；`post_ui` 改為執行前檢查 `winfo_exists()`。
+- 驗證：在 scratchpad 的臨時 venv（customtkinter + PyMuPDF + Pillow，**無 pdf2docx / Tesseract**）以 mainloop 跑冒煙測試，全部通過：加密提示、壓縮成功與同名改名、無法再壓縮時不留檔、轉換中關閉對話框後工作狀態正確、工作頁沿用卡片且只有一個計時器、新工作會出現、Dock 開檔。
+- 未涵蓋：pdf2docx 一般轉換與 OCR 成功路徑（環境缺套件），需在你的開發環境手動測一次轉 Word。

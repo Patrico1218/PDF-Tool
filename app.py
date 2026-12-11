@@ -246,6 +246,35 @@ def format_size(b):
     return f"{b / (1024 * 1024):.1f} MB"
 
 
+def unique_path(path):
+    """若檔案已存在，回傳加上 (1)、(2)… 的新路徑，避免覆蓋"""
+    base, ext = os.path.splitext(path)
+    n = 1
+    while os.path.exists(path):
+        path = f"{base} ({n}){ext}"
+        n += 1
+    return path
+
+
+def is_encrypted(pdf_path):
+    try:
+        with fitz.open(pdf_path) as doc:
+            return doc.needs_pass
+    except Exception:
+        return False
+
+
+def post_ui(widget, fn):
+    """從背景執行緒排入 UI 更新；對話框已關閉時直接忽略"""
+    def run():
+        if widget.winfo_exists():
+            fn()
+    try:
+        widget.after(0, run)
+    except (tk.TclError, RuntimeError):
+        pass
+
+
 def analyze_pdf(pdf_path):
     """回傳 (頁數, 含圖片, 圖片佔比)"""
     try:
@@ -280,12 +309,21 @@ def estimate_size(file_size, image_ratio, quality):
 
 
 
-# ── 壓縮對話框 ───────────────────────────────────────────────────────────────
-class CompressDialog(ctk.CTkToplevel):
+# ── 對話框共用骨架 ───────────────────────────────────────────────────────────
+PRIMARY_BTN   = dict(fg_color=PRIMARY, hover_color=PRIMARY_CONTAINER, text_color=ON_PRIMARY)
+SECONDARY_BTN = dict(fg_color=SURFACE_HIGHEST, hover_color=OUTLINE_VAR, text_color=ON_SURFACE)
+
+
+class PdfDialog(ctk.CTkToplevel):
+    """選檔 → 檢查 → 背景執行 → 回報結果；子類別填入文字設定並實作 _run()"""
+    TITLE = SUBTITLE = ACTION_TEXT = BUSY_TEXT = BUSY_STATUS = TASK_LABEL = ""
+    WIDTH, HEIGHT = 500, 300
+    BTN_STYLE = SECONDARY_BTN
+
     def __init__(self, parent, input_path=None):
         super().__init__(parent)
-        self.title("縮小 PDF 容量")
-        self.geometry("520x560")
+        self.title(self.TITLE)
+        self.geometry(f"{self.WIDTH}x{self.HEIGHT}")
         self.resizable(False, False)
         self.configure(fg_color=SURFACE)
         self.grab_set()
@@ -294,19 +332,15 @@ class CompressDialog(ctk.CTkToplevel):
 
         self.input_path = input_path
         self._task_id: str | None = None
-        self.quality_var = tk.StringVar(value="ebook")
-        self._est_labels: dict[str, ctk.CTkLabel] = {}
         self._build()
         if input_path:
-            self._refresh_file_label()
-            threading.Thread(target=self._analyze, daemon=True).start()
+            self._on_file_selected()
 
     def _build(self):
-        # 標題
-        ctk.CTkLabel(self, text="縮小 PDF 容量",
+        ctk.CTkLabel(self, text=self.TITLE,
                      font=ctk.CTkFont(FONT, 20, "bold"),
                      text_color=ON_SURFACE).pack(anchor="w", padx=28, pady=(28, 2))
-        ctk.CTkLabel(self, text="選擇品質預設並選取 PDF 檔案。",
+        ctk.CTkLabel(self, text=self.SUBTITLE,
                      font=ctk.CTkFont(FONT, 13),
                      text_color=ON_SURFACE_VAR).pack(anchor="w", padx=28)
 
@@ -317,12 +351,102 @@ class CompressDialog(ctk.CTkToplevel):
                                         font=ctk.CTkFont(FONT, 13),
                                         text_color=ON_SURFACE_VAR)
         self.file_label.pack(side="left", padx=16, pady=12)
-        ctk.CTkButton(file_frame, text="瀏覽", width=72,
-                      fg_color=PRIMARY, hover_color=PRIMARY_CONTAINER,
-                      text_color=ON_PRIMARY, corner_radius=8,
-                      font=ctk.CTkFont(FONT, 13),
+        ctk.CTkButton(file_frame, text="瀏覽", width=72, corner_radius=8,
+                      font=ctk.CTkFont(FONT, 13), **self.BTN_STYLE,
                       command=self._browse).pack(side="right", padx=10, pady=8)
 
+        self._build_options()
+
+        # 狀態
+        self.status_label = ctk.CTkLabel(self, text="",
+                                          font=ctk.CTkFont(FONT, 13),
+                                          text_color=ON_SURFACE_VAR,
+                                          wraplength=self.WIDTH - 60, justify="left")
+        self.status_label.pack(anchor="w", padx=28, pady=(12, 4))
+
+        # 執行按鈕
+        self.action_btn = ctk.CTkButton(
+            self, text=self.ACTION_TEXT, **self.BTN_STYLE,
+            font=ctk.CTkFont(FONT, 14, "bold"),
+            height=46, corner_radius=12,
+            command=self._start)
+        self.action_btn.pack(fill="x", padx=28, pady=(0, 28))
+
+    def _build_options(self):
+        pass
+
+    def _browse(self):
+        path = filedialog.askopenfilename(
+            title="選擇 PDF 檔案", filetypes=[("PDF 檔案", "*.pdf")])
+        if path:
+            self.input_path = path
+            self._on_file_selected()
+
+    def _on_file_selected(self):
+        name = os.path.basename(self.input_path)
+        size = os.path.getsize(self.input_path)
+        self.file_label.configure(text=f"{name}  （{format_size(size)}）")
+
+    def _precheck(self):
+        """子類別額外的開始前檢查；回傳 False 則不執行"""
+        return True
+
+    def _start(self):
+        if not self.input_path:
+            messagebox.showwarning("未選擇檔案", "請先選擇一個 PDF 檔案。", parent=self)
+            return
+        if is_encrypted(self.input_path):
+            messagebox.showwarning("PDF 已加密", "此 PDF 設有密碼，請先移除密碼後再處理。", parent=self)
+            return
+        if not self._precheck():
+            return
+        self.action_btn.configure(state="disabled", text=self.BUSY_TEXT)
+        self.status_label.configure(text=self.BUSY_STATUS, text_color=ON_SURFACE_VAR)
+        self._task_id = _task_add(f"{os.path.basename(self.input_path)} — {self.TASK_LABEL}")
+        threading.Thread(target=self._run_safely, daemon=True).start()
+
+    def _run_safely(self):
+        try:
+            self._run()
+        except Exception as e:
+            self._finish("error", f"錯誤：{str(e)[:120]}")
+
+    def _run(self):
+        raise NotImplementedError
+
+    def _set_status(self, msg):
+        _task_update(self._task_id, status="running", message=msg)
+        post_ui(self, lambda: self.status_label.configure(
+            text=msg, text_color=ON_SURFACE_VAR))
+
+    def _finish(self, status, msg, color=None):
+        # 在背景執行緒呼叫：先更新工作記錄，對話框已關閉也不會卡在執行中
+        _task_update(self._task_id, status=status, message=msg)
+        color = color or (SUCCESS_COLOR if status == "done" else ERROR_COLOR)
+        post_ui(self, lambda: self._show_result(msg, color))
+
+    def _show_result(self, msg, color):
+        self.action_btn.configure(state="normal", text=self.ACTION_TEXT)
+        self.status_label.configure(text=msg, text_color=color)
+
+
+# ── 壓縮對話框 ───────────────────────────────────────────────────────────────
+class CompressDialog(PdfDialog):
+    TITLE       = "縮小 PDF 容量"
+    SUBTITLE    = "選擇品質預設並選取 PDF 檔案。"
+    ACTION_TEXT = "開始壓縮  →"
+    BUSY_TEXT   = "壓縮中…"
+    BUSY_STATUS = "正在壓縮，請稍候…"
+    TASK_LABEL  = "PDF 壓縮"
+    WIDTH, HEIGHT = 520, 560
+    BTN_STYLE   = PRIMARY_BTN
+
+    def __init__(self, parent, input_path=None):
+        self.quality_var = tk.StringVar(value="ebook")
+        self._est_labels: dict[str, ctk.CTkLabel] = {}
+        super().__init__(parent, input_path)
+
+    def _build_options(self):
         # PDF 資訊面板
         self.info_frame = ctk.CTkFrame(self, fg_color=SURFACE_LOW, corner_radius=10)
         self.info_frame.pack(fill="x", padx=28, pady=(0, 8))
@@ -361,43 +485,17 @@ class CompressDialog(ctk.CTkToplevel):
             est.grid(row=0, column=1, sticky="e")
             self._est_labels[val] = est
 
-        # 狀態
-        self.status_label = ctk.CTkLabel(self, text="",
-                                          font=ctk.CTkFont(FONT, 13),
-                                          text_color=ON_SURFACE_VAR,
-                                          wraplength=460, justify="left")
-        self.status_label.pack(anchor="w", padx=28, pady=(12, 4))
-
-        # 執行按鈕
-        self.action_btn = ctk.CTkButton(
-            self, text="開始壓縮  →",
-            fg_color=PRIMARY, hover_color=PRIMARY_CONTAINER,
-            text_color=ON_PRIMARY,
-            font=ctk.CTkFont(FONT, 14, "bold"),
-            height=46, corner_radius=12,
-            command=self._start)
-        self.action_btn.pack(fill="x", padx=28, pady=(0, 28))
-
-    def _browse(self):
-        path = filedialog.askopenfilename(
-            title="選擇 PDF 檔案", filetypes=[("PDF 檔案", "*.pdf")])
-        if path:
-            self.input_path = path
-            self._refresh_file_label()
-            threading.Thread(target=self._analyze, daemon=True).start()
-
-    def _refresh_file_label(self):
-        name = os.path.basename(self.input_path)
-        size = os.path.getsize(self.input_path)
-        self.file_label.configure(text=f"{name}  （{format_size(size)}）")
+    def _on_file_selected(self):
+        super()._on_file_selected()
         self.info_label.configure(text="分析中…")
         for lbl in self._est_labels.values():
             lbl.configure(text="計算中…")
+        threading.Thread(target=self._analyze, daemon=True).start()
 
     def _analyze(self):
         pages, has_images, img_ratio = analyze_pdf(self.input_path)
         file_size = os.path.getsize(self.input_path)
-        self.after(0, lambda: self._update_info(pages, has_images, img_ratio, file_size))
+        post_ui(self, lambda: self._update_info(pages, has_images, img_ratio, file_size))
 
     def _update_info(self, pages, has_images, img_ratio, file_size):
         img_text = "含圖片" if has_images else "純文字"
@@ -409,24 +507,18 @@ class CompressDialog(ctk.CTkToplevel):
             est_bytes, reduction = estimate_size(file_size, img_ratio, quality)
             lbl.configure(text=f"→ 約 {format_size(est_bytes)}（-{reduction*100:.0f}%）")
 
-    def _start(self):
-        if not self.input_path:
-            messagebox.showwarning("未選擇檔案", "請先選擇一個 PDF 檔案。", parent=self)
-            return
+    def _precheck(self):
         if not get_gs_path():
             messagebox.showerror("找不到 Ghostscript",
                                  "請先安裝 Ghostscript：\n\nbrew install ghostscript",
                                  parent=self)
-            return
-        self.action_btn.configure(state="disabled", text="壓縮中…")
-        self.status_label.configure(text="正在壓縮，請稍候…", text_color=ON_SURFACE_VAR)
-        self._task_id = _task_add(f"{os.path.basename(self.input_path)} — PDF 壓縮")
-        threading.Thread(target=self._compress, daemon=True).start()
+            return False
+        return True
 
-    def _compress(self):
+    def _run(self):
         quality   = self.quality_var.get()
         base, ext = os.path.splitext(self.input_path)
-        output    = f"{base}_compressed{ext}"
+        output    = unique_path(f"{base}_compressed{ext}")
         gs        = get_gs_path()
 
         if quality == "balanced":
@@ -443,151 +535,53 @@ class CompressDialog(ctk.CTkToplevel):
                    f"-dPDFSETTINGS={setting}",
                    "-dNOPAUSE", "-dQUIET", "-dBATCH",
                    f"-sOutputFile={output}", self.input_path]
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-            if r.returncode == 0 and os.path.exists(output):
-                orig = os.path.getsize(self.input_path)
-                new  = os.path.getsize(output)
-                pct  = (1 - new / orig) * 100
-                self.after(0, lambda: self._done(output, orig, new, pct))
-            else:
-                self.after(0, lambda: self._error(r.stderr or "未知錯誤"))
-        except Exception as e:
-            self.after(0, lambda: self._error(str(e)))
 
-    def _done(self, output, orig, new, pct):
-        self.action_btn.configure(state="normal", text="開始壓縮  →")
-        msg = (f"✓ 完成！\n"
-               f"原始：{format_size(orig)}  →  壓縮後：{format_size(new)}  （-{pct:.0f}%）\n"
-               f"輸出：{os.path.basename(output)}")
-        self.status_label.configure(text=msg, text_color=SUCCESS_COLOR)
-        if self._task_id:
-            _task_update(self._task_id, status="done", message=msg)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if r.returncode != 0 or not os.path.exists(output):
+            raise RuntimeError(r.stderr or "未知錯誤")
 
-    def _error(self, msg):
-        self.action_btn.configure(state="normal", text="開始壓縮  →")
-        self.status_label.configure(text=f"錯誤：{msg[:120]}", text_color=ERROR_COLOR)
-        if self._task_id:
-            _task_update(self._task_id, status="error", message=f"錯誤：{msg[:120]}")
+        orig = os.path.getsize(self.input_path)
+        new  = os.path.getsize(output)
+        if new >= orig:
+            os.remove(output)
+            self._finish("done", "此檔案已無法再壓縮，未產生新檔案。", ON_SURFACE_VAR)
+            return
+        pct  = (1 - new / orig) * 100
+        self._finish("done",
+                     f"✓ 完成！\n"
+                     f"原始：{format_size(orig)}  →  壓縮後：{format_size(new)}  （-{pct:.0f}%）\n"
+                     f"輸出：{os.path.basename(output)}")
 
 
 # ── 轉換對話框 ───────────────────────────────────────────────────────────────
-class ConvertDialog(ctk.CTkToplevel):
-    def __init__(self, parent, input_path=None):
-        super().__init__(parent)
-        self.title("轉換為 Word")
-        self.geometry("500x300")
-        self.resizable(False, False)
-        self.configure(fg_color=SURFACE)
-        self.grab_set()
-        self.lift()
-        self.focus_force()
+class ConvertDialog(PdfDialog):
+    TITLE       = "轉換為 Word"
+    SUBTITLE    = "將 PDF 轉換為可編輯的 Word 文件格式。"
+    ACTION_TEXT = "開始轉換  →"
+    BUSY_TEXT   = "轉換中…"
+    BUSY_STATUS = "正在分析 PDF…"
+    TASK_LABEL  = "轉換為 Word"
 
-        self.input_path = input_path
-        self._task_id: str | None = None
-        self._build()
-        if input_path:
-            self._refresh_file_label()
-
-    def _build(self):
-        ctk.CTkLabel(self, text="轉換為 Word",
-                     font=ctk.CTkFont(FONT, 20, "bold"),
-                     text_color=ON_SURFACE).pack(anchor="w", padx=28, pady=(28, 2))
-        ctk.CTkLabel(self, text="將 PDF 轉換為可編輯的 Word 文件格式。",
-                     font=ctk.CTkFont(FONT, 13),
-                     text_color=ON_SURFACE_VAR).pack(anchor="w", padx=28)
-
-        file_frame = ctk.CTkFrame(self, fg_color=SURFACE_HIGH, corner_radius=12)
-        file_frame.pack(fill="x", padx=28, pady=16)
-        self.file_label = ctk.CTkLabel(file_frame, text="尚未選擇檔案",
-                                        font=ctk.CTkFont(FONT, 13),
-                                        text_color=ON_SURFACE_VAR)
-        self.file_label.pack(side="left", padx=16, pady=12)
-        ctk.CTkButton(file_frame, text="瀏覽", width=72,
-                      fg_color=SURFACE_HIGHEST, text_color=ON_SURFACE,
-                      hover_color=OUTLINE_VAR, corner_radius=8,
-                      font=ctk.CTkFont(FONT, 13),
-                      command=self._browse).pack(side="right", padx=10, pady=8)
-
-        self.status_label = ctk.CTkLabel(self, text="",
-                                          font=ctk.CTkFont(FONT, 13),
-                                          text_color=ON_SURFACE_VAR,
-                                          wraplength=440, justify="left")
-        self.status_label.pack(anchor="w", padx=28, pady=(4, 8))
-
-        self.action_btn = ctk.CTkButton(
-            self, text="開始轉換  →",
-            fg_color=SURFACE_HIGHEST, text_color=ON_SURFACE,
-            hover_color=OUTLINE_VAR,
-            font=ctk.CTkFont(FONT, 14, "bold"),
-            height=46, corner_radius=12,
-            command=self._start)
-        self.action_btn.pack(fill="x", padx=28, pady=(0, 28))
-
-    def _browse(self):
-        path = filedialog.askopenfilename(
-            title="選擇 PDF 檔案", filetypes=[("PDF 檔案", "*.pdf")])
-        if path:
-            self.input_path = path
-            self._refresh_file_label()
-
-    def _refresh_file_label(self):
-        name = os.path.basename(self.input_path)
-        size = os.path.getsize(self.input_path)
-        self.file_label.configure(text=f"{name}  （{format_size(size)}）")
-
-    def _start(self):
-        if not self.input_path:
-            messagebox.showwarning("未選擇檔案", "請先選擇一個 PDF 檔案。", parent=self)
-            return
-        self.action_btn.configure(state="disabled", text="轉換中…")
-        self.status_label.configure(text="正在分析 PDF…", text_color=ON_SURFACE_VAR)
-        self._task_id = _task_add(f"{os.path.basename(self.input_path)} — 轉換為 Word")
-        threading.Thread(target=self._convert, daemon=True).start()
-
-    def _convert(self):
-        try:
-            output = os.path.splitext(self.input_path)[0] + ".docx"
-            if should_use_ocr(self.input_path):
-                err = validate_ocr_ready()
-                if err:
-                    raise RuntimeError(err)
-                self._set_status("偵測為掃描 PDF，使用 OCR 辨識文字…\nOCR 可能需要較長時間，請稍候…")
-                ocr_pdf_to_docx(self.input_path, output, self._set_status)
-                self.after(0, lambda: self._done(output, "已使用 OCR 辨識"))
-            else:
-                if not HAS_PDF2DOCX:
-                    raise RuntimeError("缺少 pdf2docx 套件，無法使用一般轉換。")
-                self._set_status("偵測到可編輯文字，使用一般轉換…")
-                cv = Converter(self.input_path)
-                try:
-                    cv.convert(output)
-                finally:
-                    cv.close()
-                self.after(0, lambda: self._done(output, "已使用一般轉換"))
-        except Exception as e:
-            self.after(0, lambda: self._error(str(e)))
-
-    def _set_status(self, msg):
-        self.after(0, lambda: self.status_label.configure(
-            text=msg, text_color=ON_SURFACE_VAR))
-        if self._task_id:
-            _task_update(self._task_id, status="running", message=msg)
-
-    def _done(self, output, mode):
-        self.action_btn.configure(state="normal", text="開始轉換  →")
-        msg = f"✓ 完成！{mode}\n輸出：{os.path.basename(output)}"
-        self.status_label.configure(
-            text=msg,
-            text_color=SUCCESS_COLOR)
-        if self._task_id:
-            _task_update(self._task_id, status="done", message=msg)
-
-    def _error(self, msg):
-        self.action_btn.configure(state="normal", text="開始轉換  →")
-        self.status_label.configure(text=f"錯誤：{msg[:120]}", text_color=ERROR_COLOR)
-        if self._task_id:
-            _task_update(self._task_id, status="error", message=f"錯誤：{msg[:120]}")
+    def _run(self):
+        output = unique_path(os.path.splitext(self.input_path)[0] + ".docx")
+        if should_use_ocr(self.input_path):
+            err = validate_ocr_ready()
+            if err:
+                raise RuntimeError(err)
+            self._set_status("偵測為掃描 PDF，使用 OCR 辨識文字…\nOCR 可能需要較長時間，請稍候…")
+            ocr_pdf_to_docx(self.input_path, output, self._set_status)
+            mode = "已使用 OCR 辨識"
+        else:
+            if not HAS_PDF2DOCX:
+                raise RuntimeError("缺少 pdf2docx 套件，無法使用一般轉換。")
+            self._set_status("偵測到可編輯文字，使用一般轉換…")
+            cv = Converter(self.input_path)
+            try:
+                cv.convert(output)
+            finally:
+                cv.close()
+            mode = "已使用一般轉換"
+        self._finish("done", f"✓ 完成！{mode}\n輸出：{os.path.basename(output)}")
 
 
 # ── 側邊欄導覽按鈕 ────────────────────────────────────────────────────────────
@@ -628,6 +622,14 @@ class App(ctk.CTk):
 
         self._nav_buttons: dict[str, NavButton] = {}
         self._active_page = "home"
+        self._task_cards: dict[str, tuple] = {}   # task id → (卡片, 上次顯示的狀態)
+        self._tasks_after: str | None = None
+
+        # macOS 原生：從 Finder 拖曳至 Dock 圖示
+        try:
+            self.createcommand("::tk::mac::OpenDocument", self._on_open_document)
+        except Exception:
+            pass
 
         self._build_sidebar()
         self._build_main()
@@ -664,15 +666,6 @@ class App(ctk.CTk):
                             command=lambda k=key: self._navigate(k))
             btn.pack(fill="x", pady=2)
             self._nav_buttons[key] = btn
-
-        profile = ctk.CTkFrame(self.sidebar, fg_color=SURFACE_LOW, corner_radius=12)
-        profile.pack(side="bottom", fill="x", padx=12, pady=16)
-        ctk.CTkLabel(profile, text="Patrick",
-                     font=ctk.CTkFont(FONT, 13, "bold"),
-                     text_color=ON_SURFACE).pack(anchor="w", padx=14, pady=(10, 0))
-        ctk.CTkLabel(profile, text="本機版本",
-                     font=ctk.CTkFont(FONT, 11),
-                     text_color=ON_SURFACE_VAR).pack(anchor="w", padx=14, pady=(0, 10))
 
     # ── 主內容區 ──────────────────────────────────────────────────────────────
     def _build_main(self):
@@ -815,12 +808,6 @@ class App(ctk.CTk):
             w.bind("<Button-1>", on_click)
             w.configure(cursor="hand2")
 
-        # macOS 原生：從 Finder 拖曳至 Dock 圖示
-        try:
-            self.createcommand("::tk::mac::OpenDocument", self._on_open_document)
-        except Exception:
-            pass
-
     def _on_open_document(self, *args):
         """macOS 拖曳至 Dock 圖示或 Finder 開啟"""
         for path in args:
@@ -837,77 +824,94 @@ class App(ctk.CTk):
                      font=ctk.CTkFont(FONT, 14),
                      text_color=ON_SURFACE_VAR).pack(anchor="w", padx=52, pady=(0, 28))
 
+        self._task_cards = {}
         if not TASKS:
             ctk.CTkLabel(self.canvas, text="目前沒有進行中的工作。",
                          font=ctk.CTkFont(FONT, 14),
                          text_color=ON_SURFACE_VAR).pack(anchor="w", padx=52)
-            return
-
         for t in reversed(TASKS):
             card = ctk.CTkFrame(self.canvas, fg_color=SURFACE_LOWEST,
                                 corner_radius=14,
                                 border_width=1, border_color=OUTLINE_VAR)
             card.pack(fill="x", padx=52, pady=(0, 14))
+            self._fill_task_card(card, t)
 
-            inner = ctk.CTkFrame(card, fg_color="transparent")
-            inner.pack(fill="x", padx=24, pady=18)
+        # 停留在工作頁時每秒檢查；只保留一個計時器，避免來回切頁後重複刷新
+        if self._tasks_after:
+            self.after_cancel(self._tasks_after)
+        self._tasks_after = self.after(1000, self._refresh_tasks)
 
-            # 標題列
-            if t["status"] == "running":
-                icon = "⏳"
-                icon_color = PRIMARY
-            elif t["status"] == "done":
-                icon = "✓"
-                icon_color = SUCCESS_COLOR
-            else:
-                icon = "✗"
-                icon_color = ERROR_COLOR
+    def _fill_task_card(self, card, t):
+        for w in card.winfo_children():
+            w.destroy()
+        self._task_cards[t["id"]] = (card, (t["status"], t["message"]))
 
-            title_row = ctk.CTkFrame(inner, fg_color="transparent")
-            title_row.pack(fill="x")
-            ctk.CTkLabel(title_row, text=icon,
-                         font=ctk.CTkFont(FONT, 14, "bold"),
-                         text_color=icon_color).pack(side="left")
-            ctk.CTkLabel(title_row, text=f"  {t['name']}",
-                         font=ctk.CTkFont(FONT, 14, "bold"),
-                         text_color=ON_SURFACE).pack(side="left")
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(fill="x", padx=24, pady=18)
 
-            # 進度條（進行中顯示不確定式）
-            if t["status"] == "running":
-                pb = ctk.CTkProgressBar(inner,
-                                        mode="indeterminate",
-                                        fg_color=SURFACE_HIGH,
-                                        progress_color=PRIMARY,
-                                        height=8,
-                                        corner_radius=4)
-                pb.pack(fill="x", pady=(12, 4))
-                pb.start()
-            else:
-                pb = ctk.CTkProgressBar(inner,
-                                        mode="determinate",
-                                        fg_color=SURFACE_HIGH,
-                                        progress_color=SUCCESS_COLOR if t["status"] == "done" else ERROR_COLOR,
-                                        height=8,
-                                        corner_radius=4)
-                pb.pack(fill="x", pady=(12, 4))
-                pb.set(1.0)
+        # 標題列
+        if t["status"] == "running":
+            icon = "⏳"
+            icon_color = PRIMARY
+        elif t["status"] == "done":
+            icon = "✓"
+            icon_color = SUCCESS_COLOR
+        else:
+            icon = "✗"
+            icon_color = ERROR_COLOR
 
-            # 訊息
-            if t["message"]:
-                msg_color = SUCCESS_COLOR if t["status"] == "done" else (ERROR_COLOR if t["status"] == "error" else ON_SURFACE_VAR)
-                ctk.CTkLabel(inner, text=t["message"],
-                             font=ctk.CTkFont(FONT, 12),
-                             text_color=msg_color,
-                             wraplength=700, justify="left").pack(anchor="w", pady=(4, 0))
+        title_row = ctk.CTkFrame(inner, fg_color="transparent")
+        title_row.pack(fill="x")
+        ctk.CTkLabel(title_row, text=icon,
+                     font=ctk.CTkFont(FONT, 14, "bold"),
+                     text_color=icon_color).pack(side="left")
+        ctk.CTkLabel(title_row, text=f"  {t['name']}",
+                     font=ctk.CTkFont(FONT, 14, "bold"),
+                     text_color=ON_SURFACE).pack(side="left")
 
-        # 若有執行中的任務，每秒重新渲染
-        if any(t["status"] == "running" for t in TASKS):
-            self.canvas.after(1000, self._refresh_tasks_if_active)
+        # 進度條（進行中顯示不確定式）
+        if t["status"] == "running":
+            pb = ctk.CTkProgressBar(inner,
+                                    mode="indeterminate",
+                                    fg_color=SURFACE_HIGH,
+                                    progress_color=PRIMARY,
+                                    height=8,
+                                    corner_radius=4)
+            pb.pack(fill="x", pady=(12, 4))
+            pb.start()
+        else:
+            pb = ctk.CTkProgressBar(inner,
+                                    mode="determinate",
+                                    fg_color=SURFACE_HIGH,
+                                    progress_color=SUCCESS_COLOR if t["status"] == "done" else ERROR_COLOR,
+                                    height=8,
+                                    corner_radius=4)
+            pb.pack(fill="x", pady=(12, 4))
+            pb.set(1.0)
 
-    def _refresh_tasks_if_active(self):
-        if self._active_page == "tasks":
+        # 訊息
+        if t["message"]:
+            msg_color = SUCCESS_COLOR if t["status"] == "done" else (ERROR_COLOR if t["status"] == "error" else ON_SURFACE_VAR)
+            ctk.CTkLabel(inner, text=t["message"],
+                         font=ctk.CTkFont(FONT, 12),
+                         text_color=msg_color,
+                         wraplength=700, justify="left").pack(anchor="w", pady=(4, 0))
+
+    def _refresh_tasks(self):
+        self._tasks_after = None
+        if self._active_page != "tasks":
+            return
+        if {t["id"] for t in TASKS} != self._task_cards.keys():
+            # 有新增的工作（例如從 Dock 開啟檔案）才整頁重建
             self._clear_canvas()
             self._show_tasks()
+            return
+        # 只重建狀態有變動的卡片，不閃爍、不重置捲動位置
+        for t in TASKS:
+            card, shown = self._task_cards[t["id"]]
+            if shown != (t["status"], t["message"]):
+                self._fill_task_card(card, t)
+        self._tasks_after = self.after(1000, self._refresh_tasks)
 
     # ── 預留頁面 ──────────────────────────────────────────────────────────────
     def _show_placeholder(self, name):
